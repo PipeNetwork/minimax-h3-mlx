@@ -8,6 +8,7 @@ fail=0
 run() { echo; echo "=== $1 ==="; $PY "$1" 2>&1 | grep -vE "^(Modular|/opt/homebrew.*Warning|  WeightNorm)" || fail=1; }
 
 python3 tests/test_dit_smoke.py || fail=1
+run tests/test_sampler.py
 run tests/test_keyframe_preprocessing.py
 run tests/test_dit_parity.py
 run tests/test_video_vae_parity.py

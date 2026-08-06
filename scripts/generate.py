@@ -31,7 +31,12 @@ def main() -> int:
     parser.add_argument("-t", "--transformer", default=None,
                         help="a quantized transformer directory to use instead of the release's")
     parser.add_argument("-d", "--duration", type=float, default=5.0, help="seconds, 5 to 15")
-    parser.add_argument("-s", "--steps", type=int, default=16, help="sigma grid points; drives steps - 1 forwards")
+    parser.add_argument("-s", "--steps", type=int, default=16,
+                        help="sigma grid points; drives steps - 1 forwards. With --sampler euler, "
+                             "~50 is the reference-quality tier; 16-21 visibly under-steps motion. "
+                             "With --sampler res_multistep, 21 points match euler at ~50.")
+    parser.add_argument("--sampler", choices=["euler", "res_multistep"], default="euler",
+                        help="integrator: euler (reference) or res_multistep (2nd order)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--aspect", type=int, nargs=2, default=(16, 9))
     parser.add_argument("--height", type=int, default=None, help="canvas override, multiple of 32")
@@ -66,6 +71,7 @@ def main() -> int:
         height=args.height,
         width=args.width,
         drop_adaln=not args.keep_adaln,
+        sampler=args.sampler,
     )
 
     output = Path(args.output)

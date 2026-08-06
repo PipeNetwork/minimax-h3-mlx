@@ -115,9 +115,9 @@ class MiniMaxH3Pipeline:
 
     # -- schedule -----------------------------------------------------------------------------
 
-    def _build_schedules(self, num_inference_steps: int):
-        video = MiniMaxH3Scheduler(shift=self.config.sigma_shift_video)
-        audio = MiniMaxH3Scheduler(shift=self.config.sigma_shift_audio)
+    def _build_schedules(self, num_inference_steps: int, sampler: str = "euler"):
+        video = MiniMaxH3Scheduler(shift=self.config.sigma_shift_video, sampler=sampler)
+        audio = MiniMaxH3Scheduler(shift=self.config.sigma_shift_audio, sampler=sampler)
         video.set_timesteps(num_inference_steps)
         audio.set_timesteps(num_inference_steps)
         return video, audio
@@ -220,6 +220,7 @@ class MiniMaxH3Pipeline:
         height: int | None = None,
         width: int | None = None,
         drop_adaln: bool = True,
+        sampler: str = "euler",
         verbose: bool = True,
     ) -> GenerationResult:
         """Generate a clip.
@@ -231,6 +232,8 @@ class MiniMaxH3Pipeline:
             height, width: override the canvas ``aspect`` would resolve to. Both must be multiples
                 of 32. H3 was released for a 768-pixel short edge only, so anything else is
                 off-distribution — useful for exercising the pipeline, not for quality.
+            sampler: ``"euler"`` (reference) or ``"res_multistep"`` (second-order; roughly
+                Euler-at-50-points quality from ~21 sigma points on the shift-12 schedule).
         """
         run_started = time.perf_counter()
 
@@ -290,7 +293,7 @@ class MiniMaxH3Pipeline:
             video_rows = mx.concatenate([condition_rows, video_rows])
 
         # 5. Two schedules over one shared forward.
-        video_sched, audio_sched = self._build_schedules(num_inference_steps)
+        video_sched, audio_sched = self._build_schedules(num_inference_steps, sampler)
         timestep_table, plan = self._row_timestep_plan(layout, video_sched.timesteps, audio_sched.timesteps)
         self._ensure_cache(timestep_table, drop_adaln, verbose)
 

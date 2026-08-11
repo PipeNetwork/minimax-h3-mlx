@@ -89,7 +89,7 @@ class MiniMaxH3TextEncoder:
         self.merge_size = self.vision_config.spatial_merge_size
 
         self._tokenizer = None
-        self._processor = None
+        self._image_processor = None
         self._model_dir = model_dir
 
     # -- loading ---------------------------------------------------------------------------
@@ -140,6 +140,11 @@ class MiniMaxH3TextEncoder:
             if verbose:
                 print(f"  {Path(shard).name}: kept {len(buckets['language']) + len(buckets['vision'])}")
 
+        # mlx-vlm's vision tower owns the framework-layout conversion for its Conv3d patch
+        # projection: torch stores (out, in, depth, height, width), while MLX stores channels last.
+        if self.vision is not None:
+            buckets["vision"] = self.vision.sanitize(buckets["vision"])
+
         for bucket, module in (("language", self.language), ("vision", self.vision)):
             if module is None:
                 continue
@@ -167,12 +172,24 @@ class MiniMaxH3TextEncoder:
         return self._tokenizer
 
     @property
-    def processor(self):
-        if self._processor is None:
-            from transformers import AutoProcessor
+    def image_processor(self):
+        """Load only the PIL image preprocessor needed by H3 keyframes.
 
-            self._processor = AutoProcessor.from_pretrained(str(self._model_dir.parent / "processor"))
-        return self._processor
+        ``AutoProcessor`` also constructs Qwen's video processor. Recent transformers releases
+        implement that unused component with torch/torchvision, which made the otherwise pure-MLX
+        keyframe path fail when those optional validation dependencies were absent. The checkpoint
+        identifies its image preprocessor as Qwen2-VL, and transformers ships an equivalent PIL /
+        NumPy backend for it, so load that component directly.
+        """
+        if self._image_processor is None:
+            from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import (
+                Qwen2VLImageProcessorPil,
+            )
+
+            self._image_processor = Qwen2VLImageProcessorPil.from_pretrained(
+                str(self._model_dir.parent / "processor")
+            )
+        return self._image_processor
 
     # -- request presentation --------------------------------------------------------------
 
@@ -190,10 +207,11 @@ class MiniMaxH3TextEncoder:
         vision_inputs = None
 
         if images:
-            vision = self.processor.image_processor(images=images, return_tensors="np")
+            processor = self.image_processor
+            vision = processor(images=images, return_tensors="np")
             pixel_values = np.asarray(vision["pixel_values"])
             grid_thw = np.asarray(vision["image_grid_thw"])
-            merge = self.processor.image_processor.merge_size**2
+            merge = processor.merge_size**2
             start = self.tokenizer.convert_tokens_to_ids("<|vision_start|>")
             pad = self.tokenizer.convert_tokens_to_ids("<|image_pad|>")
             end = self.tokenizer.convert_tokens_to_ids("<|vision_end|>")
@@ -218,6 +236,21 @@ class MiniMaxH3TextEncoder:
         )
 
     # -- forward ---------------------------------------------------------------------------
+
+    def _merge_image_features(
+        self, input_ids: mx.array, inputs_embeds: mx.array, image_features: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        """Scatter vision features into the matching image-token positions."""
+        from mlx_vlm.models.qwen3_vl.qwen3_vl import Model
+
+        merged, expanded_mask = Model.merge_input_ids_with_image_features(
+            image_features,
+            inputs_embeds,
+            input_ids,
+            self.image_token_id,
+            -1,  # H3's request presentation contains images, never Qwen video tokens.
+        )
+        return merged, expanded_mask[..., 0]
 
     def _hidden_states(
         self,
@@ -265,9 +298,9 @@ class MiniMaxH3TextEncoder:
                 mx.array(pixel_values).astype(self.dtype), grid_thw, output_hidden_states=True
             )
             inputs_embeds = self.language.embed_tokens(input_ids)
-            image_mask = input_ids == self.image_token_id
-            inputs_embeds = mx.where(image_mask[..., None], hidden.astype(inputs_embeds.dtype)[None], inputs_embeds)
-            visual_pos_masks = image_mask
+            inputs_embeds, visual_pos_masks = self._merge_image_features(
+                input_ids, inputs_embeds, hidden.astype(inputs_embeds.dtype)
+            )
 
         # Qwen3-VL's 3D M-RoPE index, derived from the vision-start/pad token ids.
         position_ids, _ = LanguageModel.get_rope_index(

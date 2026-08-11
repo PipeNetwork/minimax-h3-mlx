@@ -33,27 +33,45 @@ def _linspace_1_to_0(n: int) -> np.ndarray:
 
 
 class MiniMaxH3Scheduler:
-    """Rectified-flow Euler scheduler (``eta = 0``) with exponential sigma shift.
+    """Rectified-flow scheduler with exponential sigma shift and two integrators.
 
     ``sigma' = s*sigma / (1 + (s-1)*sigma)`` over a ``linspace(1, 0, N)`` grid. The terminal ``0``
     is part of the grid (the shift maps ``0`` to exactly ``0``), so ``N`` sigmas drive ``N - 1``
     model evaluations and ``timesteps = 1 - sigmas[:-1]``.
+
+    ``sampler`` selects the integrator:
+
+    * ``"euler"`` — the reference first-order update (``eta = 0``), bit-identical to upstream.
+    * ``"res_multistep"`` — the second-order exponential multistep of arXiv:2308.02157, as
+      implemented by ComfyUI's ``sample_res_multistep`` (``eta = 0``, no cfg++). The first step and
+      the terminal step (``sigma_next = 0``) fall back to Euler; middle steps reuse the previous
+      x0 prediction. A second-order step's local error is roughly the square of Euler's, which is
+      what makes ~20 evaluations comparable to ~50 Euler evaluations on this model's shift-12
+      schedule.
     """
 
     order = 1
 
-    def __init__(self, shift: float = 12.0):
+    def __init__(self, shift: float = 12.0, sampler: str = "euler"):
         if shift <= 0:
             raise ValueError(f"`shift` must be positive, got {shift}.")
+        if sampler not in ("euler", "res_multistep"):
+            raise ValueError(f"`sampler` must be 'euler' or 'res_multistep', got {sampler!r}.")
         self._shift = float(shift)
+        self._sampler = sampler
         self.sigmas: mx.array | None = None
         self.timesteps: mx.array | None = None
         self.num_inference_steps: int | None = None
         self._step_index: int | None = None
+        self._old_denoised: mx.array | None = None
 
     @property
     def shift(self) -> float:
         return self._shift
+
+    @property
+    def sampler(self) -> str:
+        return self._sampler
 
     @property
     def step_index(self) -> int | None:
@@ -101,6 +119,7 @@ class MiniMaxH3Scheduler:
         self.timesteps = mx.array([1.0 - s for s in values[:-1]], dtype=mx.float32)
         self.num_inference_steps = len(values) - 1
         self._step_index = None
+        self._old_denoised = None
 
     def index_for_timestep(self, timestep: float) -> int:
         """Map a timestep value to its schedule index. The schedule is strictly increasing in t."""
@@ -148,8 +167,31 @@ class MiniMaxH3Scheduler:
         sigma = np.float32(self.sigmas[self._step_index].item())
         sigma_next = np.float32(self.sigmas[self._step_index + 1].item())
         ratio = sigma_next / sigma
-        one_minus_ratio = float(np.float32(1.0) - ratio)
 
-        prev = float(ratio) * sample.astype(mx.float32) + one_minus_ratio * denoised.astype(mx.float32)
+        use_multistep = (
+            self._sampler == "res_multistep"
+            and self._old_denoised is not None
+            and float(sigma_next) > 0.0
+        )
+        if use_multistep:
+            # ComfyUI's res_multistep with eta = 0: exponential 2nd-order multistep in
+            # t = -log(sigma). e^{-h} is exactly sigma_next / sigma, so the Euler blend above is
+            # this update's first-order truncation (b1 + b2 == phi1).
+            sigma_prev = np.float32(self.sigmas[self._step_index - 1].item())
+            h = np.float32(np.log(sigma) - np.log(sigma_next))
+            c2 = np.float32(np.log(sigma) - np.log(sigma_prev)) / h
+            phi1 = np.float32(-np.expm1(-h)) / h
+            phi2 = np.float32(phi1 - np.float32(1.0)) / np.float32(-h)
+            b1 = float(phi1 - phi2 / c2)
+            b2 = float(phi2 / c2)
+            prev = float(ratio) * sample.astype(mx.float32) + float(h) * (
+                b1 * denoised.astype(mx.float32) + b2 * self._old_denoised.astype(mx.float32)
+            )
+        else:
+            one_minus_ratio = float(np.float32(1.0) - ratio)
+            prev = float(ratio) * sample.astype(mx.float32) + one_minus_ratio * denoised.astype(mx.float32)
+
+        if self._sampler == "res_multistep":
+            self._old_denoised = denoised.astype(mx.float32)
         self._step_index += 1
         return prev.astype(sample.dtype)

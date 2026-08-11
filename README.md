@@ -106,7 +106,26 @@ wall-clock therefore scales directly:
 |---:|---:|---:|
 | 8 | 1.2 h | 8.3 h |
 | 16 | 2.3 h | 16.6 h |
-| 50 (generic diffusers default) | 7.3 h | 52 h |
+| 50 (the recipe H3 tooling ships with) | 7.3 h | 52 h |
+
+**Step count is not a taste knob on this model.** The shift-12 video schedule packs its sigma grid
+toward high noise: at 16 points, 9 of 15 evaluations land above `sigma = 0.9` and the entire
+detail-forming tail below `sigma = 0.46` is a single Euler jump — at 21 points that terminal jump
+is still `0.39 -> 0`. The result is the characteristic "under-stepped" look: motion that goes soft
+and detail that decays over the clip while the first frame stays sharp. In a controlled A/B (same
+prompt/seed/keyframe, 8-bit DiT, 1344x768), 49 evaluations measured ~38% higher Laplacian
+sharpness through the motion window than 20 evaluations, with visibly recovered faces, glass and
+prop geometry. Treat 16 points as a scouting mode and 50 as the quality tier, matching the
+`num_inference_steps = 50` recipe used by H3's own tooling.
+
+`--sampler res_multistep` adds the second-order exponential multistep integrator
+([arXiv:2308.02157](https://arxiv.org/pdf/2308.02157), ComfyUI semantics, `eta = 0`); the default
+`--sampler euler` stays bit-identical to the reference scheduler. It is a strict improvement at
+equal step count (~8-11% early-clip sharpness at 21 points in the same A/B) but it cannot substitute
+for grid coverage: a 21-point res_multistep run does not reach 50-point Euler quality, because the
+terminal jump is first-order in every sampler. `tests/test_sampler.py` pins the integrator to a
+numpy transliteration of ComfyUI's loop (max trajectory error ~1e-7) and pins Euler to the previous
+implementation, without needing torch.
 
 Peak memory is modest — MLX's attention is flash-style and never materializes the score matrix — so
 **memory is not the constraint. Compute is.** 5 s is the shortest clip H3 supports and 15 s at 2K is
@@ -302,13 +321,15 @@ All four components were loaded from the released checkpoint and exercised:
   geometry and the VAE's temporal chunking were ported separately and agree.
 * **Text encoder** — 25.16B params over 50 layers; a prompt encodes to `(1, N, 5120)` in 0.9 s.
 
-The keyframe (`fl2va`) path is implemented — conditioning frames are encoded through the VAE's
-spatial encoder, noised to `t = 0.999` and prepended as rows — but only the text-only `t2va` path has
-been run end to end. Two details of the reference are load-bearing there and easy to get wrong: the
+The keyframe (`fl2va`) path is implemented and has run end to end at the released 1344x768 canvas.
+Conditioning frames are encoded through the VAE's spatial encoder, noised to `t = 0.999` and
+prepended as rows. Two details of the reference are load-bearing there and easy to get wrong: the
 keyframe posterior is **sampled** rather than taken at its mode, under a generator seeded with 42
 *independently of the request seed*, and the sampled latent is **rounded through float16** before
 normalization — about 11 bits of every conditioning latent. MLX's RNG differs from torch's, so that
-draw is not bit-identical to the reference's, though everything around it is.
+draw is not bit-identical to the reference's, though everything around it is. Image preprocessing
+loads transformers' PIL / NumPy Qwen2-VL backend directly; going through `AutoProcessor` also loads
+an unused video processor and would make torch and torchvision runtime dependencies.
 
 ### End to end
 

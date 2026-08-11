@@ -10,6 +10,62 @@ video and audio latents jointly, conditioned by a frozen Qwen3-VL-32B encoder, w
 and audio VAEs. There is no autoregressive decoding and no `mlx_lm.convert` path — this repository
 is a from-scratch MLX implementation of the pipeline.
 
+## Quick start on Apple Silicon
+
+The released 768p model is large even when its DiT is quantized. A 128 GB Mac is recommended, and
+the 8-bit path below needs about **113 GB on disk**: ~78 GB of shared upstream components plus the
+35.3 GB quantized transformer. Check the performance section before downloading; a real render
+still takes tens of minutes to hours because the initial release uses full attention.
+
+Create an environment and install the runtime dependencies:
+
+```bash
+python3 -m venv .venv
+./.venv/bin/pip install -U pip
+./.venv/bin/pip install -r requirements.txt
+```
+
+`ffmpeg` is needed to mux the generated frames and stereo audio into an MP4. On macOS it can be
+installed with `brew install ffmpeg`.
+
+Download only the upstream components this port needs. The published MLX repositories hold the DiT,
+so downloading `FL2VA/transformer/*` as well would waste another 66.3 GB:
+
+```bash
+MODEL_ROOT=/path/to/models
+
+./.venv/bin/hf download MiniMaxAI/MiniMax-H3 \
+  --include "FL2VA/model_index.json" \
+  --include "FL2VA/processor/*" \
+  --include "FL2VA/tokenizer/*" \
+  --include "FL2VA/text_encoder/*" \
+  --include "FL2VA/video_vae/*" \
+  --include "FL2VA/audio_vae/*" \
+  --local-dir "$MODEL_ROOT/MiniMax-H3"
+
+./.venv/bin/hf download pipenetwork/MiniMax-H3-MLX-8bit \
+  --local-dir "$MODEL_ROOT/MiniMax-H3-MLX-8bit"
+```
+
+Run the weight-free smoke test, then a low-resolution wiring check. The latter is deliberately
+off-distribution and is not representative of H3's visual quality, but it makes setup failures much
+cheaper to find than a 768p render:
+
+```bash
+./.venv/bin/python tests/test_dit_smoke.py
+
+./.venv/bin/python scripts/generate.py \
+  "a red fox leaps over a mossy log" \
+  -c "$MODEL_ROOT/MiniMax-H3/FL2VA" \
+  -t "$MODEL_ROOT/MiniMax-H3-MLX-8bit" \
+  --height 256 --width 448 --steps 3 \
+  -o fox-smoke.mp4
+```
+
+Once that succeeds, omit `--height` and `--width` for the trained 768-pixel short edge. The CLI's
+`--steps` value is the number of sigma grid points, so `--steps 3` performs two DiT forwards and the
+default `--steps 16` performs fifteen.
+
 ## Architecture
 
 | Component | Class | Size | Notes |

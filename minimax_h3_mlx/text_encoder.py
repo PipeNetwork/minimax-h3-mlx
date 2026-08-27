@@ -148,7 +148,12 @@ class MiniMaxH3TextEncoder:
                 raise KeyError(
                     f"{bucket} encoder missing {len(missing)} tensors, e.g. {missing[:4]}."
                 )
-            module.update(tree_unflatten(list(buckets[bucket].items())))
+            weights = buckets[bucket]
+            if hasattr(module, "sanitize"):
+                # mlx_vlm ships torch-layout conv weights; sanitize() transposes
+                # patch_embed.proj to MLX channels-last (0, 2, 3, 4, 1).
+                weights = module.sanitize(weights)
+            module.update(tree_unflatten(list(weights.items())))
         mx.eval(self.language.parameters())
         if self.vision is not None:
             mx.eval(self.vision.parameters())
@@ -266,7 +271,15 @@ class MiniMaxH3TextEncoder:
             )
             inputs_embeds = self.language.embed_tokens(input_ids)
             image_mask = input_ids == self.image_token_id
-            inputs_embeds = mx.where(image_mask[..., None], hidden.astype(inputs_embeds.dtype)[None], inputs_embeds)
+            # Masked scatter. `hidden` has one row per merged vision patch, far shorter
+            # than the packed sequence, so mx.where cannot broadcast it into place --
+            # the reference does `inputs_embeds[image_mask] = hidden`.
+            positions = mx.array(np.flatnonzero(np.array(image_mask)[0]))
+            if positions.size != hidden.shape[0]:
+                raise ValueError(
+                    f"{positions.size} image placeholder tokens but {hidden.shape[0]} vision rows."
+                )
+            inputs_embeds[0, positions] = hidden.astype(inputs_embeds.dtype)
             visual_pos_masks = image_mask
 
         # Qwen3-VL's 3D M-RoPE index, derived from the vision-start/pad token ids.
